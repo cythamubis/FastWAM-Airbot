@@ -40,6 +40,16 @@ dependencies = [
   "wandb==0.23.1",
 ]
 
+[project.optional-dependencies]
+data-conversion = [
+  "flatbuffers==25.2.10",
+  "foxglove-schemas-flatbuffer==0.3.0",
+  "mcap==1.3.1",
+  "opencv-python-headless==4.11.0.86",
+  "PyYAML==6.0.2",
+  "rosbags==0.11.2",
+]
+
 [tool.setuptools.package-dir]
 "" = "src"
 

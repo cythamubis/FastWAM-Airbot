@@ -2,14 +2,14 @@
 
 **Fast-WAM: Do World Action Models Need Test-time Future Imagination?** 的官方代码仓库。
 
-[![English](https://img.shields.io/badge/README-English-111111.svg)](./README.md)
-[![中文](https://img.shields.io/badge/README-%E4%B8%AD%E6%96%87-d14836.svg)](./README_zh.md)
+[English](./README.md)
+[中文](./README_zh.md)
 
-[![arXiv](https://img.shields.io/badge/arXiv-2603.16666-b31b1b.svg)](https://arxiv.org/abs/2603.16666)
-[![Project Page](https://img.shields.io/badge/Project_Page-Fast--WAM-2ea44f.svg)](https://yuantianyuan01.github.io/FastWAM/)
-[![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-f7c843)](https://huggingface.co/yuanty/fastwam)
-[![Hugging Face Dataset - LIBERO](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Dataset%20LIBERO-f7c843)](https://huggingface.co/datasets/yuanty/LIBERO-fastwam)
-[![Hugging Face Dataset - RoboTwin](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Dataset%20RoboTwin-f7c843)](https://huggingface.co/datasets/yuanty/robotwin2.0-fastwam)
+[arXiv](https://arxiv.org/abs/2603.16666)
+[Project Page](https://yuantianyuan01.github.io/FastWAM/)
+[Hugging Face Model](https://huggingface.co/yuanty/fastwam)
+[Hugging Face Dataset - LIBERO](https://huggingface.co/datasets/yuanty/LIBERO-fastwam)
+[Hugging Face Dataset - RoboTwin](https://huggingface.co/datasets/yuanty/robotwin2.0-fastwam)
 
 本仓库包含 FastWAM 在 LIBERO / RoboTwin 上的训练与评估代码。
 
@@ -124,6 +124,7 @@ python experiments/libero/run_libero_manager.py \
 
 - [File Structure](#file-structure)
 - [环境安装](#环境安装)
+- [数据转换](#数据转换)
 - [模型准备](#模型准备)
 - [数据集下载](#数据集下载)
 - [使用 Release 权重推理](#使用-release-权重推理)
@@ -167,6 +168,57 @@ pip install torch==2.7.1+cu128 torchvision==0.22.1+cu128 --extra-index-url https
 pip install -e .
 ```
 
+### 使用 uv
+
+在远程 worker 上，推荐使用 `uv` 创建和同步项目环境，不依赖系统是否提供
+`pip`。项目按 Python 3.10 兼容性配置，并固定使用 CUDA 12.8 版本的 PyTorch：
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="/home/cytham/.local/bin:$PATH"
+
+cd /home/cytham/workspace/gitlab/FastWAM
+uv python install 3.10
+uv sync \
+  --python 3.10 \
+  --extra data-conversion \
+  --index https://download.pytorch.org/whl/cu128 \
+  --index-strategy unsafe-best-match
+```
+
+该命令会创建或更新 `.venv` 和 `uv.lock`。如果已经激活了一个虚拟环境（例如
+命令行前显示 `(FastWAM)`），使用 `--active` 将依赖安装到当前激活的环境：
+
+```bash
+uv sync \
+  --active \
+  --extra data-conversion \
+  --index https://download.pytorch.org/whl/cu128 \
+  --index-strategy unsafe-best-match
+```
+
+`data-conversion` extra 会安装 MCAP、FlatBuffers、OpenCV 及其他数据转换依赖。
+如果只进行训练或推理，可以去掉 `--extra data-conversion`。推荐使用
+`uv run ...` 在同步后的环境中执行命令，例如：
+
+```bash
+uv run python scripts/train.py ...
+```
+
+## 数据转换
+
+仓库已包含 Cora/AIRBOT 开门数据的 MCAP → LeRobot v2.1 转换脚本。安装可选依赖后，按专项文档执行：
+
+```bash
+pip install -e '.[data-conversion]'
+```
+
+使用 uv 时，在上面的 `uv sync` 命令中加入
+`--extra data-conversion` 即可安装相同的可选依赖。
+
+- [Cora/AIRBOT MCAP 转 LeRobot 指南](docs/cora_airbot_mcap_to_lerobot.md)
+- [开门数据审计与已知问题](docs/NEW_WORKSTATION_OPEN_DOOR_GAP.md)
+
 ## 模型准备
 
 这一步同时是训练和推理的前置项。
@@ -195,7 +247,7 @@ python scripts/preprocess_action_dit_backbone.py \
 
 Fast-WAM 使用的 LIBERO 预处理数据已发布到：
 
-- https://huggingface.co/datasets/yuanty/LIBERO-fastwam
+- [https://huggingface.co/datasets/yuanty/LIBERO-fastwam](https://huggingface.co/datasets/yuanty/LIBERO-fastwam)
 
 先下载全部压缩包，再全部解压：
 
@@ -223,7 +275,7 @@ data/libero_mujoco3.3.2/
 
 Fast-WAM 使用的 RoboTwin 预处理数据已发布到：
 
-- https://huggingface.co/datasets/yuanty/robotwin2.0-fastwam
+- [https://huggingface.co/datasets/yuanty/robotwin2.0-fastwam](https://huggingface.co/datasets/yuanty/robotwin2.0-fastwam)
 
 先下载全部分卷文件，再拼接并解压：
 
@@ -329,11 +381,11 @@ python experiments/robotwin/run_robotwin_manager.py \
   MULTIRUN.num_gpus=8
 ```
 
-为了加速 RoboTwin 评测，我们在 [`configs/sim_robotwin.yaml`](./configs/sim_robotwin.yaml) 中打开了 `EVALUATION.skip_get_obs_within_replan=true`。
+为了加速 RoboTwin 评测，我们在 `[configs/sim_robotwin.yaml](./configs/sim_robotwin.yaml)` 中打开了 `EVALUATION.skip_get_obs_within_replan=true`。
 它会在一次 replan 窗口内连续执行一个 action chunk 时跳过 RGB 渲染，评测更快，但保存下来的视频帧率会低。
 如果想保存完整视频，可以把它设为 `false`。
 
-**注意：**我们测试用的是**unseen**指令，这点和Motus对齐。而[Lingbot-VA](https://github.com/Robbyant/lingbot-va/blob/661d52a59dc634a650efcd10a79d06bbb17ea81f/evaluation/robotwin/eval_polict_client_openpi.py#L308)使用的是**seen**，你可以尝试设置`EVALUATION.instruction_type=seen`来使用**seen**指令，理论上会提高一两个点。
+**注意：我们测试用的是unseen**指令，这点和Motus对齐。而[Lingbot-VA](https://github.com/Robbyant/lingbot-va/blob/661d52a59dc634a650efcd10a79d06bbb17ea81f/evaluation/robotwin/eval_polict_client_openpi.py#L308)使用的是**seen**，你可以尝试设置`EVALUATION.instruction_type=seen`来使用**seen**指令，理论上会提高一两个点。
 
 ## 训练
 
@@ -354,7 +406,6 @@ python scripts/precompute_text_embeds.py task=robotwin_uncond_3cam_384_1e-4
 ```bash
 torchrun --standalone --nproc_per_node=8 scripts/precompute_text_embeds.py task=libero_uncond_2cam224_1e-4
 ```
-
 
 ### 2) 训练（以 fastwam 为例）
 
@@ -395,7 +446,6 @@ ln -sfn "$(pwd)/experiments/robotwin/fastwam_policy" "$(pwd)/third_party/RoboTwi
 python experiments/robotwin/run_robotwin_manager.py task={task_name} ckpt={ckpt_path}
 ```
 
-
 常用 `task_name` 示例：
 
 ```text
@@ -420,3 +470,4 @@ robotwin_uncond_3cam_384_1e-4
   url={https://arxiv.org/abs/2603.16666}
 }
 ```
+

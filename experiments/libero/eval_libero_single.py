@@ -256,22 +256,12 @@ def _extract_sim_state(obs: dict) -> np.ndarray:
     return state
 
 
-def _denormalize_action(action: torch.Tensor, processor: FastWAMProcessor) -> np.ndarray:
-    if action.ndim == 2:
-        action = action.unsqueeze(0)
-    if action.ndim != 3:
-        raise ValueError(f"Expected action tensor [B, T, D], got {tuple(action.shape)}")
-
-    action_meta = processor.shape_meta["action"]
-    if len(action_meta) != 1:
-        raise ValueError(
-            "LIBERO eval currently expects a single merged action key in shape_meta['action']."
-        )
-
-    action_key = action_meta[0]["key"]
-    normalizer = processor.normalizer.normalizers["action"][action_key]
-    action = action.to(dtype=torch.float32, device="cpu")
-    denorm = normalizer.backward(action)
+def _denormalize_action(
+    action: torch.Tensor,
+    processor: FastWAMProcessor,
+    state: np.ndarray,
+) -> np.ndarray:
+    denorm = processor.denormalize_action_for_control(action, state)
     return denorm.numpy()
 
 
@@ -437,7 +427,7 @@ def _predict_action_chunk(
             )
     action = pred["action"]  # [T, D]
 
-    action = _denormalize_action(action, processor)[0]  # [T, D]
+    action = _denormalize_action(action, processor, _extract_sim_state(obs))[0]  # [T, D]
 
     # The dataloader flips the sign of the gripper action to align with other datasets
     # (0 = close, 1 = open), so flip it back (-1 = open, +1 = close) before executing the action

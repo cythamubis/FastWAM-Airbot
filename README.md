@@ -140,6 +140,7 @@ per task):
 
 - [File Structure](#file-structure)
 - [Environment Setup](#environment-setup)
+- [Data Conversion](#data-conversion)
 - [Model Preparation](#model-preparation)
 - [Dataset Download](#dataset-download)
 - [Inference with Released Checkpoints](#inference-with-released-checkpoints)
@@ -182,6 +183,56 @@ pip install -U pip
 pip install torch==2.7.1+cu128 torchvision==0.22.1+cu128 --extra-index-url https://download.pytorch.org/whl/cu128
 pip install -e .
 ```
+
+### Using uv
+
+On worker machines, `uv` can create and synchronize the project environment
+without requiring a system `pip`. The project pins Python 3.10-compatible
+dependencies and PyTorch CUDA 12.8 wheels:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="/home/cytham/.local/bin:$PATH"
+
+cd /home/cytham/workspace/gitlab/FastWAM
+uv python install 3.10
+uv sync \
+  --python 3.10 \
+  --extra data-conversion \
+  --index https://download.pytorch.org/whl/cu128 \
+  --index-strategy unsafe-best-match
+```
+
+This creates or updates `.venv` and `uv.lock`. If a virtual environment is
+already activated, add `--active` to install into that environment:
+
+```bash
+uv sync \
+  --active \
+  --extra data-conversion \
+  --index https://download.pytorch.org/whl/cu128 \
+  --index-strategy unsafe-best-match
+```
+
+The `data-conversion` extra installs MCAP, FlatBuffers, OpenCV, and related
+conversion dependencies. Omit `--extra data-conversion` for training or
+inference only. Use `uv run ...` to execute commands in the synchronized
+environment, for example `uv run python scripts/train.py ...`.
+
+## Data Conversion
+
+The Cora/AIRBOT open-door MCAP-to-LeRobot v2.1 conversion pipeline is included
+in `scripts/`. Install its optional dependencies and follow the dedicated guide:
+
+```bash
+pip install -e '.[data-conversion]'
+```
+
+With uv, the same optional dependencies are included by passing
+`--extra data-conversion` to `uv sync` as shown above.
+
+- [Cora/AIRBOT MCAP to LeRobot guide](docs/cora_airbot_mcap_to_lerobot.md)
+- [Open-door dataset audit and known gaps](docs/NEW_WORKSTATION_OPEN_DOOR_GAP.md)
 
 ## Model Preparation
 

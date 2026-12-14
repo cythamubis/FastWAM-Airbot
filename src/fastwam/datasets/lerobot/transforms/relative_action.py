@@ -82,8 +82,34 @@ class RelativePoseTransform:
     
 
 class RelativeJointTransform:
-    def __init__(self, keys: List[str]):
+    """Express future absolute targets relative to the first observed state.
+
+    This follows OpenPI's ``DeltaActions`` convention: every target in the
+    action chunk is compared with the current/first state.  It is *not* a
+    frame-to-frame ``q[t + 1] - q[t]`` transform, so deployment should add the
+    current state once and must not apply a cumulative sum.
+
+    ``mask`` selects the action dimensions that are relative.  Unmasked
+    dimensions are passed through unchanged, which is useful for keeping a
+    gripper command as an absolute value while converting the arm joints to
+    relative targets.
+    """
+
+    def __init__(self, keys: List[str], mask: List[bool] | None = None):
         self.keys = keys
+        self.mask = None if mask is None else tuple(bool(value) for value in mask)
+
+    def _mask_for(self, action: torch.Tensor) -> torch.Tensor | None:
+        if self.mask is None:
+            return None
+        if len(self.mask) != action.shape[-1]:
+            raise ValueError(
+                "RelativeJointTransform mask length must match action dimension: "
+                f"mask={len(self.mask)} action_dim={action.shape[-1]}"
+            )
+        return torch.as_tensor(self.mask, dtype=torch.bool, device=action.device).reshape(
+            (1,) * (action.ndim - 1) + (action.shape[-1],)
+        )
 
     def forward(self, batch: Dict):
         # for close-loop eval, "action" may not be in batch
@@ -91,14 +117,20 @@ class RelativeJointTransform:
             return batch
         
         for k in self.keys:
-            # NOTE: fixed to the first frame
-            batch["action"][k] = batch["action"][k] - batch["state"][k][..., :1, :]
+            # NOTE: fixed to the first frame, following OpenPI's DeltaActions.
+            action = batch["action"][k]
+            relative = action - batch["state"][k][..., :1, :]
+            mask = self._mask_for(action)
+            batch["action"][k] = relative if mask is None else torch.where(mask, relative, action)
 
         return batch
 
     def backward(self, batch: Dict):
         for k in self.keys:
-            # NOTE: fixed to the first frame
-            batch["action"][k] = batch["action"][k] + batch["state"][k][..., :1, :]
+            # NOTE: fixed to the first frame, following OpenPI's AbsoluteActions.
+            action = batch["action"][k]
+            absolute = action + batch["state"][k][..., :1, :]
+            mask = self._mask_for(action)
+            batch["action"][k] = absolute if mask is None else torch.where(mask, absolute, action)
         
         return batch

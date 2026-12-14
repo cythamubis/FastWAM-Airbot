@@ -17,11 +17,16 @@ logger = get_logger(__name__)
 class ActionHead(nn.Module):
     def __init__(self, hidden_dim: int, out_dim: int, eps: float):
         super().__init__()
+        #elementwise_affine=False，表示 LayerNorm 自己不学习固定的 scale/bias，而是完全由扩散时间动态生成
         self.norm = nn.LayerNorm(hidden_dim, eps=eps, elementwise_affine=False)
         self.proj = nn.Linear(hidden_dim, out_dim)
+        #self.modulation：可学习的“基础调制参数”
         self.modulation = nn.Parameter(torch.randn(1, 2, hidden_dim) / hidden_dim**0.5)
 
     def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        '''
+        t:表示扩散时间步编码[B,H]
+        '''
         shift, scale = (self.modulation.to(dtype=t.dtype, device=t.device) + t.unsqueeze(1)).chunk(2, dim=1)
         shift = shift.squeeze(1)
         scale = scale.squeeze(1)

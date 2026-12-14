@@ -119,6 +119,65 @@ class FastWAMProcessor(BaseProcessor):
             stats=dataset_stats,
         )
 
+    def denormalize_action_for_control(
+        self,
+        action: torch.Tensor,
+        state: torch.Tensor | np.ndarray,
+    ) -> torch.Tensor:
+        """Convert a model action chunk back to the controller action space.
+
+        ``action`` is the normalized, merged model output.  ``state`` must be
+        the current *raw* state in the same coordinate system as the dataset.
+        After denormalization, configured action/state transforms are reversed
+        so relative action representations (for example OpenPI-style joint
+        offsets) become controller-ready absolute targets.
+
+        This helper intentionally handles the single merged action/state key
+        used by the deployment entry points.  Training and multi-key dataset
+        processing continue to use ``postprocess``.
+        """
+        action_meta = self.shape_meta["action"]
+        state_meta = self.shape_meta["state"]
+        if len(action_meta) != 1 or len(state_meta) != 1:
+            raise ValueError(
+                "denormalize_action_for_control requires exactly one action and state key, "
+                f"got actions={len(action_meta)} states={len(state_meta)}"
+            )
+
+        if action.ndim == 2:
+            action = action.unsqueeze(0)
+        if action.ndim != 3:
+            raise ValueError(f"Expected action [T,D] or [B,T,D], got {tuple(action.shape)}")
+
+        action_key = action_meta[0]["key"]
+        state_key = state_meta[0]["key"]
+        action_normalizer = self.normalizer.normalizers["action"][action_key]
+        action_raw = action_normalizer.backward(action.to(dtype=torch.float32, device="cpu"))
+
+        state_raw = torch.as_tensor(state, dtype=torch.float32, device=action_raw.device)
+        if state_raw.ndim == 1:
+            state_raw = state_raw.view(1, 1, -1)
+        elif state_raw.ndim == 2:
+            state_raw = state_raw.unsqueeze(1)
+        elif state_raw.ndim == 3 and state_raw.shape[1] >= 1:
+            state_raw = state_raw[:, :1, :]
+        else:
+            raise ValueError(f"Expected current state [D], [B,D], or [B,T,D], got {tuple(state_raw.shape)}")
+        if state_raw.shape[0] not in (1, action_raw.shape[0]):
+            raise ValueError(
+                "State batch dimension must be 1 or match action batch dimension: "
+                f"state={tuple(state_raw.shape)} action={tuple(action_raw.shape)}"
+            )
+
+        batch = {
+            "action": {action_key: action_raw},
+            "state": {state_key: state_raw},
+        }
+        if self.action_state_transforms is not None:
+            for transform in reversed(self.action_state_transforms):
+                batch = transform.backward(batch)
+        return batch["action"][action_key]
+
     def augment_instruction(self, data: Dict[str, str] | List[str]) -> List[str]:
         """
         Args:

@@ -1,8 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-NPROC_PER_NODE="${1:?Usage: bash scripts/train_zero1.sh <nproc_per_node> [hydra_overrides...]}"
-shift
+if (($# > 0)) && [[ "${1}" =~ ^[0-9]+$ ]]; then
+  NPROC_PER_NODE="${1}"
+  shift
+else
+  NPROC_PER_NODE="${FASTWAM_NPROC_PER_NODE:-8}"
+fi
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${REPO_ROOT}"
+
+DEFAULT_MODEL_BASE_PATH="/home/cytham/data/fastWAM/checkpoints"
+DEFAULT_OUTPUT_ROOT="/home/cytham/data/fastWAM/runs"
+DEFAULT_TASK="cora_airbot_open_door_delta_joint_2cam224_1e-4"
+
+MODEL_BASE_PATH="${FASTWAM_MODEL_BASE_PATH:-${DEFAULT_MODEL_BASE_PATH}}"
+ACTION_DIT_PATH="${FASTWAM_ACTION_DIT_PATH:-${MODEL_BASE_PATH}/action_dit/ActionDiT_linear_interp_Wan22_alphascale_1024hdim.pt}"
+OUTPUT_ROOT="${FASTWAM_OUTPUT_ROOT:-${DEFAULT_OUTPUT_ROOT}}"
+TASK_CONFIG="${FASTWAM_TASK:-${DEFAULT_TASK}}"
+WANDB_ENABLED="${FASTWAM_WANDB_ENABLED:-true}"
+BATCH_SIZE="${FASTWAM_BATCH_SIZE:-1}"
+GRAD_ACCUM_STEPS="${FASTWAM_GRAD_ACCUM_STEPS:-2}"
+GRADIENT_CHECKPOINTING="${FASTWAM_GRADIENT_CHECKPOINTING:-true}"
+
+export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-${MODEL_BASE_PATH}}"
+export DIFFSYNTH_SKIP_DOWNLOAD="${DIFFSYNTH_SKIP_DOWNLOAD:-true}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+
+# Match the CUDA Toolkit to torch==2.7.1+cu128 instead of using a host's newer
+# /usr/local/cuda symlink. An explicit CUDA_HOME always takes precedence.
+if [[ -z "${CUDA_HOME:-}" && -x /usr/local/cuda-12.8/bin/nvcc ]]; then
+  export CUDA_HOME="/usr/local/cuda-12.8"
+fi
+if [[ -n "${CUDA_HOME:-}" ]]; then
+  export PATH="${CUDA_HOME}/bin:${PATH}"
+  export LD_LIBRARY_PATH="${CUDA_HOME}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
 
 EXTRA_ARGS=("$@")
 NUM_MACHINES="${NNODES:-1}"
@@ -19,6 +53,21 @@ if ! is_integer "${NUM_MACHINES}" || ! is_integer "${MACHINE_RANK}"; then
   exit 1
 fi
 
+if ! is_integer "${NPROC_PER_NODE}" || ((NPROC_PER_NODE < 1)); then
+  echo "Error: nproc_per_node (${NPROC_PER_NODE}) must be a positive integer." >&2
+  exit 1
+fi
+
+if ! is_integer "${BATCH_SIZE}" || ((BATCH_SIZE < 1)); then
+  echo "Error: batch_size (${BATCH_SIZE}) must be a positive integer." >&2
+  exit 1
+fi
+
+if ! is_integer "${GRAD_ACCUM_STEPS}" || ((GRAD_ACCUM_STEPS < 1)); then
+  echo "Error: gradient_accumulation_steps (${GRAD_ACCUM_STEPS}) must be a positive integer." >&2
+  exit 1
+fi
+
 extract_task_basename() {
   local cfg="$1"
   if [[ "${cfg}" == task/* ]]; then
@@ -30,7 +79,7 @@ extract_task_basename() {
   return 1
 }
 
-TASK_BASENAME="train"
+TASK_BASENAME="${TASK_CONFIG%.yaml}"
 for ((i = 0; i < ${#EXTRA_ARGS[@]}; i++)); do
   arg="${EXTRA_ARGS[$i]}"
   case "${arg}" in
@@ -105,12 +154,47 @@ PY
   fi
 fi
 
+OUTPUT_DIR="${FASTWAM_OUTPUT_DIR:-${OUTPUT_ROOT}/${TASK_BASENAME}/${RUN_ID}}"
+
+if [[ ! -s "${ACTION_DIT_PATH}" ]]; then
+  echo "Error: ActionDiT backbone not found: ${ACTION_DIT_PATH}" >&2
+  exit 1
+fi
+
+if [[ -n "${FASTWAM_ACCELERATE_BIN:-}" ]]; then
+  ACCELERATE_BIN="${FASTWAM_ACCELERATE_BIN}"
+elif [[ -x "${REPO_ROOT}/.venv/bin/accelerate" ]]; then
+  ACCELERATE_BIN="${REPO_ROOT}/.venv/bin/accelerate"
+else
+  ACCELERATE_BIN="$(command -v accelerate || true)"
+fi
+
+if [[ -z "${ACCELERATE_BIN}" || ! -x "${ACCELERATE_BIN}" ]]; then
+  echo "Error: accelerate not found. Run 'uv sync --frozen --index-strategy unsafe-best-match' first." >&2
+  exit 1
+fi
+
+echo "[config] cuda_home=${CUDA_HOME:-unset}"
+echo "[config] model_base_path=${DIFFSYNTH_MODEL_BASE_PATH}"
+echo "[config] action_dit_path=${ACTION_DIT_PATH}"
+echo "[config] output_dir=${OUTPUT_DIR}"
+echo "[config] batch_size=${BATCH_SIZE} gradient_accumulation_steps=${GRAD_ACCUM_STEPS} effective_global_batch=$((BATCH_SIZE * GRAD_ACCUM_STEPS * NPROC_PER_NODE * NUM_MACHINES))"
 echo "[launch] nproc_per_node=${NPROC_PER_NODE} num_machines=${NUM_MACHINES} machine_rank=${MACHINE_RANK} run_id=${RUN_ID}"
 
-accelerate launch \
+exec "${ACCELERATE_BIN}" launch \
   --config_file scripts/accelerate_configs/accelerate_zero1_ds.yaml \
   --num_processes "${NPROC_PER_NODE}" \
+  --num_machines "${NUM_MACHINES}" \
+  --machine_rank "${MACHINE_RANK}" \
+  --main_process_ip "${MAIN_PROCESS_IP}" \
+  --main_process_port "${MAIN_PROCESS_PORT}" \
   scripts/train.py \
-  "output_dir=./runs/${TASK_BASENAME}/${RUN_ID}" \
+  "task=${TASK_CONFIG}" \
+  "model.action_dit_pretrained_path=${ACTION_DIT_PATH}" \
+  "output_dir=${OUTPUT_DIR}" \
+  "batch_size=${BATCH_SIZE}" \
+  "gradient_accumulation_steps=${GRAD_ACCUM_STEPS}" \
+  "model.mot_checkpoint_mixed_attn=${GRADIENT_CHECKPOINTING}" \
+  "wandb.enabled=${WANDB_ENABLED}" \
   "wandb.name=${TASK_BASENAME}" \
   "${EXTRA_ARGS[@]}"

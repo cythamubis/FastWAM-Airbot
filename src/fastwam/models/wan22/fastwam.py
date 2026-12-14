@@ -336,6 +336,16 @@ class FastWAM(torch.nn.Module):
                     f"got {tuple(image_is_pad.shape)} vs expected ({batch_size}, {num_frames})"
                 )
         
+        # Gradient accumulation keeps parameter gradients alive between micro
+        # batches. On a 48 GiB MIG this can leave enough reserved-but-unused
+        # allocator memory to make the next VAE encode fail on a small padding
+        # allocation. Release only cached blocks when the device is critically
+        # low; live tensors, gradients, and optimizer state are unaffected.
+        if self.device.type == "cuda":
+            free_bytes, _ = torch.cuda.mem_get_info(self.device)
+            if free_bytes < 1024**3:
+                torch.cuda.empty_cache()
+
         input_video = video.to(device=self.device, dtype=self.torch_dtype, non_blocking=True)
         input_latents = self._encode_video_latents(input_video, tiled=tiled)
         context = sample.get("context")

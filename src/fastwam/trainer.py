@@ -10,6 +10,7 @@ import time
 import numpy as np
 import torch
 from accelerate import Accelerator
+from accelerate.utils import DistributedType
 from omegaconf import DictConfig
 from PIL import Image
 from torch.optim.lr_scheduler import ConstantLR, CosineAnnealingLR, LinearLR, SequentialLR
@@ -41,6 +42,7 @@ class Wan22Trainer:
         self.max_steps = int(max_steps) if max_steps is not None else None
         self.log_every = int(cfg.log_every)
         self.save_every = int(cfg.save_every)
+        self.save_at_end = bool(cfg.get("save_at_end", True))
         self.eval_every = int(cfg.eval_every)
         self.eval_num_inference_steps = int(cfg.eval_num_inference_steps)
         self.gradient_accumulation_steps = int(cfg.gradient_accumulation_steps)
@@ -61,11 +63,19 @@ class Wan22Trainer:
             mixed_precision=self.mixed_precision,
             step_scheduler_with_optimizer=False,
         )
-        
+
+        deepspeed_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
+        if deepspeed_plugin is None:
+            zero_stage = "disabled"
+        else:
+            zero_stage = deepspeed_plugin.deepspeed_config.get("zero_optimization", {}).get(
+                "stage", "unknown"
+            )
+
         logger.info(
             "Accelerate training: distributed_type=%s zero_stage=%s world_size=%d process_index=%d cfg_mixed_precision=%s accelerator_mixed_precision=%s grad_accum=%d grad_clip=%.4f",
             self.accelerator.distributed_type,
-            self.accelerator.state.deepspeed_plugin.deepspeed_config.get("zero_optimization", {}).get("stage", "unknown"),
+            zero_stage,
             self.accelerator.num_processes,
             self.accelerator.process_index,
             self.mixed_precision,
@@ -86,12 +96,15 @@ class Wan22Trainer:
         proprio_encoder = getattr(self.model, "proprio_encoder", None)
         if proprio_encoder is not None:
             trainable_params.extend(list(proprio_encoder.parameters()))
+        use_fused_adamw = bool(trainable_params) and all(param.is_cuda for param in trainable_params)
         self.optimizer = torch.optim.AdamW(
             trainable_params,
             lr=self.learning_rate,
             weight_decay=self.weight_decay,
             betas=(0.9, 0.95),
+            fused=use_fused_adamw,
         )
+        logger.info("Using AdamW optimizer: fused=%s", use_fused_adamw)
         
         self.train_loader = self._build_loader(self.train_dataset, worker_init_fn=worker_init_fn)
         total_train_steps = self._estimate_total_train_steps()
@@ -150,6 +163,15 @@ class Wan22Trainer:
 
         val_size = len(self.val_dataset) if self.val_dataset is not None else len(self.train_dataset)
         logger.info("Train/val dataset size: %d/%d", len(self.train_dataset), val_size)
+
+    def _unwrap_model(self):
+        # Accelerate's generic unwrap helper imports DeepSpeed whenever the
+        # package is installed, even when this run uses DistributedType.NO.
+        # DeepSpeed then requires CUDA_HOME/nvcc during import. A single-GPU
+        # prepare does not wrap the model, so returning it directly is correct.
+        if self.accelerator.distributed_type == DistributedType.NO:
+            return self.model
+        return self.accelerator.unwrap_model(self.model)
 
     def _init_wandb(self):
         if not self.wandb_enabled or not self.accelerator.is_main_process:
@@ -297,13 +319,13 @@ class Wan22Trainer:
         if not resume_path.exists():
             raise FileNotFoundError(f"Resume checkpoint not found: {resume}")
         logger.info("Loading weight checkpoint only: %s", resume)
-        self.accelerator.unwrap_model(self.model).load_checkpoint(str(resume_path), optimizer=None)
+        self._unwrap_model().load_checkpoint(str(resume_path), optimizer=None)
         logger.warning("Loaded .pt weights only; optimizer/scheduler/step were not restored under ZeRO2.")
 
     def _set_dit_only_train_mode(self):
         # Match DiffSynth's freeze_except("dit"): only DiT stays trainable/in-train-mode.
         logger.info("Setting DiT to train mode and freezing other model components.")
-        model = self.accelerator.unwrap_model(self.model)
+        model = self._unwrap_model()
         self._apply_dit_only_train_mode(model)
 
     @staticmethod
@@ -401,7 +423,7 @@ class Wan22Trainer:
         if self.val_dataset is None:
             return None
 
-        model = self.accelerator.unwrap_model(self.model)
+        model = self._unwrap_model()
         was_dit_training = model.dit.training
         model.eval()
 
@@ -492,6 +514,9 @@ class Wan22Trainer:
                 }
                 batch = processor.action_state_merger.backward(batch)
                 batch = processor.normalizer.backward(batch)
+                if processor.action_state_transforms is not None:
+                    for transform in reversed(processor.action_state_transforms):
+                        batch = transform.backward(batch)
                 merged_batch = {
                     "action": {meta["key"]: batch["action"][meta["key"]].squeeze(0) for meta in action_meta},
                     "state": {meta["key"]: batch["state"][meta["key"]].squeeze(0) for meta in state_meta},
@@ -588,7 +613,7 @@ class Wan22Trainer:
         return result
 
     def _save_weights_checkpoint(self, step_tag: str):
-        model = self.accelerator.unwrap_model(self.model)
+        model = self._unwrap_model()
         ckpt_path = os.path.join(self.weights_dir, f"{step_tag}.pt")
         model.save_checkpoint(ckpt_path, optimizer=None, step=self.global_step)
         return ckpt_path
@@ -669,8 +694,6 @@ class Wan22Trainer:
     def train(self):
         self._set_dit_only_train_mode()
 
-        unwrapped_model = self.accelerator.unwrap_model(self.model)
-
         if self.max_steps is None:
             raise ValueError("`max_steps` must be set before entering the while-step training loop.")
 
@@ -691,7 +714,7 @@ class Wan22Trainer:
                 continue
 
             with self.accelerator.accumulate(self.model):
-                train_model = self.model if hasattr(self.model, "training_loss") else self.accelerator.unwrap_model(self.model)
+                train_model = self.model if hasattr(self.model, "training_loss") else self._unwrap_model()
 
                 with self.accelerator.autocast():
                     loss, loss_dict = train_model.training_loss(sample)
@@ -793,22 +816,28 @@ class Wan22Trainer:
                             )
 
                     if self.global_step >= self.max_steps:
-                        ckpt_info = self.save_checkpoint()
-                        if self.accelerator.is_main_process:
-                            logger.info(
-                                "[done] max_steps reached step=%d weights=%s state=%s",
-                                self.global_step,
-                                ckpt_info["weights_path"],
-                                ckpt_info["state_path"],
-                            )
+                        if self.save_at_end:
+                            ckpt_info = self.save_checkpoint()
+                            if self.accelerator.is_main_process:
+                                logger.info(
+                                    "[done] max_steps reached step=%d weights=%s state=%s",
+                                    self.global_step,
+                                    ckpt_info["weights_path"],
+                                    ckpt_info["state_path"],
+                                )
+                        elif self.accelerator.is_main_process:
+                            logger.info("[done] max_steps reached step=%d without final checkpoint", self.global_step)
                         return
 
-        ckpt_info = self.save_checkpoint()
-        if self.accelerator.is_main_process:
-            logger.info(
-                "[done] training finished step=%d weights=%s state=%s",
-                self.global_step,
-                ckpt_info["weights_path"],
-                ckpt_info["state_path"],
-            )
+        if self.save_at_end:
+            ckpt_info = self.save_checkpoint()
+            if self.accelerator.is_main_process:
+                logger.info(
+                    "[done] training finished step=%d weights=%s state=%s",
+                    self.global_step,
+                    ckpt_info["weights_path"],
+                    ckpt_info["state_path"],
+                )
+        elif self.accelerator.is_main_process:
+            logger.info("[done] training finished step=%d without final checkpoint", self.global_step)
         

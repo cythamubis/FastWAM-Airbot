@@ -203,19 +203,8 @@ class WorldActionRobotWinPolicy:
         state_batch = self.processor.normalizer.forward(state_batch)
         return state_batch["state"][state_key]
 
-    def _denormalize_action(self, action: torch.Tensor) -> np.ndarray:
-        if action.ndim == 2:
-            action = action.unsqueeze(0)
-        if action.ndim != 3:
-            raise ValueError(f"Expected action tensor [B,T,D], got {tuple(action.shape)}")
-
-        action_meta = self.processor.shape_meta["action"]
-        if len(action_meta) != 1:
-            raise ValueError("Expected exactly one merged action key in shape_meta['action'].")
-
-        action_key = action_meta[0]["key"]
-        normalizer = self.processor.normalizer.normalizers["action"][action_key]
-        denorm = normalizer.backward(action.to(dtype=torch.float32, device="cpu"))
+    def _denormalize_action(self, action: torch.Tensor, state: np.ndarray) -> np.ndarray:
+        denorm = self.processor.denormalize_action_for_control(action, state)
         return denorm.numpy()
 
     def _build_robotwin_image_tensor(self, observation: Dict[str, Any]) -> torch.Tensor:
@@ -261,7 +250,7 @@ class WorldActionRobotWinPolicy:
             self._timing_rollout["infer_s"] += time.perf_counter() - infer_t0
 
         action_tensor = pred["action"]  # [T, D]
-        action_chunk = self._denormalize_action(action_tensor)[0]  # [T, D]
+        action_chunk = self._denormalize_action(action_tensor, state_vector)[0]  # [T, D]
         return action_chunk
 
     def _fill_action_queue(self, observation: Dict[str, Any], instruction: str) -> None:
